@@ -2,6 +2,8 @@
 # =============================================================================
 #  WordPress Malware Remediation Script — Multi-User Edition
 #  Scans, verifies, and remediates WordPress installations under cPanel accounts
+#  Supports: cPanel, DirectAdmin, Plesk, InterWorx, CyberPanel, VestaCP/HestiaCP
+#            and plain Linux (no panel)
 # =============================================================================
 
 # ── Color Palette ─────────────────────────────────────────────────────────────
@@ -30,20 +32,33 @@ REPORT_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.txt"
 HTML_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.html"
 ANSI_LOG=$(mktemp)
 
-# Cleanup temp files on exit, then convert ANSI log → HTML
-trap '_build_html; rm -f "$ANSI_LOG" "$_SITE_COUNT_FILE"' EXIT
-
 # ── Tee: terminal  +  plain txt (ANSI stripped)  +  raw ANSI log for HTML ─────
+# Save the real terminal stdout as fd 3 so _drain_and_build can restore it
+# before reading ANSI_LOG. Without this the EXIT trap fires while stdout is
+# still the tee pipeline — its subshells haven't flushed yet, leaving
+# ANSI_LOG empty when Python reads it.
+exec 3>&1
 exec > >(tee \
     >(sed 's/\x1b\[[0-9;]*m//g' >> "$REPORT_FILE") \
     >(cat >> "$ANSI_LOG") \
 ) 2>&1
 
-# ── HTML Builder — called once at EXIT after all output is written ─────────────
-_build_html() {
-    # Wait briefly to ensure the ANSI_LOG pipe has flushed
-    sleep 1
+# Cleanup: drain pipeline then build HTML
+trap '_drain_and_build; rm -f "$ANSI_LOG" "$_SITE_COUNT_FILE"' EXIT
 
+_drain_and_build() {
+    # Restore stdout to the real terminal — this sends EOF to the tee
+    # pipeline subshells, causing them to flush and exit cleanly.
+    # _build_html output must NOT flow back into ANSI_LOG.
+    exec 1>&3 2>&3
+    exec 3>&-
+    # Wait for all pipeline background jobs to finish draining
+    wait
+    _build_html
+}
+
+# ── HTML Builder — called after stdout is restored and pipeline has drained ───
+_build_html() {
     local gen_time
     gen_time=$(date '+%Y-%m-%d %H:%M:%S')
 
@@ -311,7 +326,7 @@ print_user_header() {
     local user=$1
     echo -e ""
     echo -e "${BOLD}${C_ORANGE}╔══════════════════════════════════════════════════════════════════╗${RESET}"
-    echo -e "${BOLD}${C_ORANGE}║  cPanel User: ${C_WHITE}${user}$(printf '%*s' $((51 - ${#user})) '')${C_ORANGE}║${RESET}"
+    echo -e "${BOLD}${C_ORANGE}║  User: ${C_WHITE}${user}$(printf '%*s' $((59 - ${#user})) '')${C_ORANGE}║${RESET}"
     echo -e "${BOLD}${C_ORANGE}╚══════════════════════════════════════════════════════════════════╝${RESET}"
 }
 
@@ -333,12 +348,227 @@ print_final_summary() {
     echo -e "${BOLD}${C_ORANGE}║                        SCAN COMPLETE                            ║${RESET}"
     echo -e "${BOLD}${C_ORANGE}╚══════════════════════════════════════════════════════════════════╝${RESET}"
     echo -e ""
+    print_section "Control Panel   :" "${DETECTED_PANEL} (PHP: ${DETECTED_PHP_BIN})"
     print_section "Users Processed :" "$1"
     print_section "Total WP Sites  :" "$2"
     print_section "TXT Report      :" "${REPORT_FILE}"
     print_section "HTML Report     :" "${HTML_FILE}"
     echo -e "  ${DIM}${C_GRAY}Finished: $(date '+%Y-%m-%d %H:%M:%S')${RESET}"
     echo -e ""
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  CONTROL PANEL & PHP DETECTION
+#
+#  Detection order (first match wins):
+#    1. cPanel       — /usr/local/cpanel exists
+#    2. DirectAdmin  — /usr/local/directadmin exists
+#    3. Plesk        — /usr/local/psa exists
+#    4. InterWorx    — /home/interworx exists
+#    5. CyberPanel   — /usr/local/CyberCP exists
+#    6. VestaCP      — /usr/local/vesta exists
+#    7. HestiaCP     — /usr/local/hestia exists
+#    8. None         — plain Linux, search common paths
+#
+#  Within each panel, we prefer the highest available PHP CLI that can
+#  actually run WP-CLI (php >= 5.6). The chosen binary is exported as
+#  WP_PHP_BIN and injected into the WP-CLI env via WP_CLI_PHP.
+# ══════════════════════════════════════════════════════════════════════════════
+
+DETECTED_PANEL="unknown"
+DETECTED_PHP_BIN=""
+
+# -- Helper: given a list of candidate paths, return the first executable ------
+_first_executable() {
+    for p in "$@"; do
+        if [[ -x "$p" ]]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# -- Helper: given a glob pattern, return highest version match ----------------
+# Usage: _highest_glob "/opt/remi/php*/root/usr/bin/php"
+_highest_glob() {
+    local pattern="$1"
+    # Sort descending so php83 > php82 > php81 …
+    # shellcheck disable=SC2086
+    local best
+    best=$(ls -d $pattern 2>/dev/null | sort -rV | head -1)
+    [[ -x "$best" ]] && echo "$best"
+}
+
+# -- cPanel: EA-PHP binaries live under /opt/cpanel/ea-phpXX/root/usr/bin/php --
+_detect_cpanel_php() {
+    local bin
+    # Prefer EA-PHP (highest version first)
+    bin=$(_highest_glob "/opt/cpanel/ea-php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # Fallback: system php
+    command -v php 2>/dev/null
+}
+
+# -- DirectAdmin: uses Remi SCL or the system php. DA's custom paths: ----------
+#    /usr/local/php<NN>/bin/php   (CentOS DA stacks, e.g. CustomBuild 2)
+#    /opt/remi/phpXX/root/usr/bin/php  (Remi SCL on RHEL/CentOS)
+#    /usr/bin/phpXX                    (Ubuntu/Debian DA stacks)
+_detect_directadmin_php() {
+    local bin
+    # CustomBuild 2 local stacks
+    bin=$(_highest_glob "/usr/local/php*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # Remi SCL
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # Ubuntu versioned binaries
+    bin=$(_highest_glob "/usr/bin/php[0-9]*.[0-9]*")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+# -- Plesk: uses Plesk-managed PHP under /opt/plesk/php<NN>/bin/php -----------
+_detect_plesk_php() {
+    local bin
+    bin=$(_highest_glob "/opt/plesk/php*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # Remi SCL fallback (common on CentOS Plesk installs)
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+# -- InterWorx: typically uses Remi SCL on RHEL/CentOS, or system php on Debian
+_detect_interworx_php() {
+    local bin
+    # Remi SCL (most common on IWorx CentOS stacks)
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # System versioned (Debian/Ubuntu IWorx)
+    bin=$(_highest_glob "/usr/bin/php[0-9]*.[0-9]*")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+# -- CyberPanel: uses OpenLiteSpeed's bundled PHP (/usr/local/lsws/lsphpXX/bin/php)
+_detect_cyberpanel_php() {
+    local bin
+    bin=$(_highest_glob "/usr/local/lsws/lsphp*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    # Remi SCL fallback
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+# -- VestaCP / HestiaCP: usually system php or Remi SCL -----------------------
+_detect_vesta_hestia_php() {
+    local bin
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/usr/bin/php[0-9]*.[0-9]*")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+# -- Generic / no panel --------------------------------------------------------
+_detect_generic_php() {
+    local bin
+    # Try every common location, highest version first
+    bin=$(_highest_glob "/opt/remi/php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/opt/cpanel/ea-php*/root/usr/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/opt/plesk/php*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/usr/local/lsws/lsphp*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/usr/local/php*/bin/php")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    bin=$(_highest_glob "/usr/bin/php[0-9]*.[0-9]*")
+    [[ -n "$bin" ]] && { echo "$bin"; return; }
+    command -v php 2>/dev/null
+}
+
+detect_panel_and_php() {
+    print_subheading "CONTROL PANEL & PHP DETECTION"
+
+    if   [[ -d /usr/local/cpanel ]]; then
+        DETECTED_PANEL="cPanel"
+        DETECTED_PHP_BIN=$(_detect_cpanel_php)
+
+    elif [[ -d /usr/local/directadmin ]]; then
+        DETECTED_PANEL="DirectAdmin"
+        DETECTED_PHP_BIN=$(_detect_directadmin_php)
+
+    elif [[ -d /usr/local/psa ]]; then
+        DETECTED_PANEL="Plesk"
+        DETECTED_PHP_BIN=$(_detect_plesk_php)
+
+    elif [[ -d /home/interworx ]]; then
+        DETECTED_PANEL="InterWorx"
+        DETECTED_PHP_BIN=$(_detect_interworx_php)
+
+    elif [[ -d /usr/local/CyberCP ]]; then
+        DETECTED_PANEL="CyberPanel"
+        DETECTED_PHP_BIN=$(_detect_cyberpanel_php)
+
+    elif [[ -d /usr/local/hestia ]]; then
+        DETECTED_PANEL="HestiaCP"
+        DETECTED_PHP_BIN=$(_detect_vesta_hestia_php)
+
+    elif [[ -d /usr/local/vesta ]]; then
+        DETECTED_PANEL="VestaCP"
+        DETECTED_PHP_BIN=$(_detect_vesta_hestia_php)
+
+    else
+        DETECTED_PANEL="None (plain Linux)"
+        DETECTED_PHP_BIN=$(_detect_generic_php)
+    fi
+
+    # ── Validate the chosen binary actually works ──────────────────────────
+    if [[ -z "$DETECTED_PHP_BIN" ]] || ! "$DETECTED_PHP_BIN" -r 'echo 1;' &>/dev/null; then
+        print_error "No working PHP binary found. Install PHP or set WP_PHP_BIN manually."
+        print_info  "  export WP_PHP_BIN=/path/to/php  # then re-run the script"
+        exit 1
+    fi
+
+    local php_ver
+    php_ver=$("$DETECTED_PHP_BIN" -r 'echo PHP_VERSION;' 2>/dev/null)
+
+    print_ok "Panel    : ${DETECTED_PANEL}"
+    print_ok "PHP bin  : ${DETECTED_PHP_BIN}"
+    print_ok "PHP ver  : ${php_ver}"
+
+    # Locate WP-CLI binary — must be a real file, not a shell alias
+    WP_BIN=$(command -v wp 2>/dev/null || echo "/usr/local/bin/wp")
+    if [[ ! -f "$WP_BIN" ]]; then
+        print_error "WP-CLI not found at '${WP_BIN}'. Install it or symlink to /usr/local/bin/wp."
+        exit 1
+    fi
+    print_ok "WP-CLI bin : ${WP_BIN}"
+
+    export WP_PHP_BIN="$DETECTED_PHP_BIN"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  HOME DIRECTORY RESOLUTION
+#
+#  Each control panel keeps user home dirs in different places.
+#    cPanel / VestaCP / HestiaCP  → /home/<user>
+#    DirectAdmin                   → /home/<user>  (same)
+#    Plesk                         → /var/www/vhosts/<user>  (or /home/<user>)
+#    InterWorx                     → /home/<user>
+#    CyberPanel                    → /home/<user>
+#
+#  We use the OS-level home dir (getent passwd) as the canonical source so
+#  this works regardless of the panel layout.
+# ══════════════════════════════════════════════════════════════════════════════
+
+get_user_home() {
+    local user="$1"
+    getent passwd "$user" 2>/dev/null | cut -d: -f6
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -370,6 +600,30 @@ is_cache_path() {
     return 1
 }
 
+# ── WP-CLI wrapper ────────────────────────────────────────────────────────────
+# Invokes: PHP_BIN WP_BIN --path=DOCROOT <args>
+#
+# WHY this form and not "WP_CLI_PHP=... wp ..."?
+#   su - resets the environment (login shell). Any variable you prepend to the
+#   -c string is set inside the child shell, but WP-CLI may still re-exec under
+#   the PATH-resolved php if it initialises before the env var is visible.
+#   Calling the PHP binary explicitly with the phar path is unambiguous:
+#   there is no PATH lookup, no env var inheritance issue, no cd needed.
+#
+# WHY --path instead of cd?
+#   If cd silently fails (permissions, broken symlink), wp runs from $HOME and
+#   finds no WP install. --path is validated by WP-CLI itself and errors loudly.
+#
+# Usage: run_wp <cpuser> <docroot> <wp subcommand and flags...>
+run_wp() {
+    local cpuser="$1" docroot="$2"
+    shift 2
+    # $* is intentional here: the caller passes a single pre-built string of
+    # flags that must not be word-split again inside the remote shell.
+    su - "$cpuser" -s /bin/bash -c \
+        "\"${WP_PHP_BIN}\" \"${WP_BIN}\" --path=\"${docroot}\" $*"
+}
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  SCAN A SINGLE WP INSTALLATION
 # ══════════════════════════════════════════════════════════════════════════════
@@ -391,7 +645,7 @@ scan_wp_installation() {
     # ── Core Checksum ─────────────────────────────────────────────────────────
     print_subheading "CORE FILE INTEGRITY"
     local checksum_output unwanted_files modified_files
-    checksum_output=$(su - "$cpuser" -s /bin/bash -c "cd \"$docroot\" && wp core verify-checksums 2>&1")
+    checksum_output=$(run_wp "$cpuser" "$docroot" "core verify-checksums 2>&1")
     unwanted_files=$(echo "$checksum_output" | grep 'File should not exist' | awk '{print $6}')
     modified_files=$(echo "$checksum_output"  | grep 'File was modified'    | awk '{print $5}')
 
@@ -417,8 +671,8 @@ scan_wp_installation() {
     # ── PHP Files in Uploads ───────────────────────────────────────────────────
     print_subheading "PHP FILES IN UPLOADS DIRECTORY"
     local php_uploads
-    php_uploads=$(su - "$cpuser" -s /bin/bash -c \
-        "find \"${docroot}/wp-content/uploads/\" -type f -iname '*.php' 2>/dev/null")
+    # Plain find — no WP-CLI needed here, run as root to avoid su overhead
+    php_uploads=$(find "${docroot}/wp-content/uploads/" -type f -iname '*.php' 2>/dev/null)
 
     if [[ -z "$php_uploads" ]]; then
         print_ok "No PHP files found in uploads."
@@ -434,8 +688,8 @@ scan_wp_installation() {
     print_subheading "PLUGIN STATUS"
 
     local plugin_checksum_fail
-    plugin_checksum_fail=$(su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp plugin verify-checksums --all --format=csv 2>/dev/null \
+    plugin_checksum_fail=$(run_wp "$cpuser" "$docroot" \
+        "plugin verify-checksums --all --format=csv 2>/dev/null \
          | grep 'File was added' | cut -d, -f1 | sort -u")
 
     if [[ -z "$plugin_checksum_fail" ]]; then
@@ -449,8 +703,8 @@ scan_wp_installation() {
     fi
 
     local plugin_updates
-    plugin_updates=$(su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp plugin list --update=available \
+    plugin_updates=$(run_wp "$cpuser" "$docroot" \
+        "plugin list --update=available \
          --fields=name,version,update_version --format=csv 2>/dev/null | tail -n +2")
 
     if [[ -z "$plugin_updates" ]]; then
@@ -470,8 +724,8 @@ scan_wp_installation() {
     print_subheading "THEME STATUS"
 
     local theme_updates
-    theme_updates=$(su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp theme list --update=available \
+    theme_updates=$(run_wp "$cpuser" "$docroot" \
+        "theme list --update=available \
          --fields=name,version,update_version --format=csv 2>/dev/null | tail -n +2")
 
     if [[ -z "$theme_updates" ]]; then
@@ -490,8 +744,8 @@ scan_wp_installation() {
     # ── Admin Users ───────────────────────────────────────────────────────────
     print_subheading "ADMINISTRATOR ACCOUNTS"
     local admins
-    admins=$(su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp user list --role=administrator \
+    admins=$(run_wp "$cpuser" "$docroot" \
+        "user list --role=administrator \
          --fields=ID,user_login,user_email,user_registered --format=csv 2>/dev/null | tail -n +2")
 
     if [[ -z "$admins" ]]; then
@@ -512,26 +766,23 @@ scan_wp_installation() {
     print_subheading "REMEDIATION ACTIONS"
 
     print_action "Re-downloading WordPress core v${version} (force overwrite)..."
-    su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp core download --force --version=\"$version\" --quiet 2>&1" \
+    run_wp "$cpuser" "$docroot" \
+        "core download --force --version=\"${version}\" --quiet 2>&1" \
         && print_ok "Core files restored." \
         || print_error "Core download failed."
 
     print_action "Setting PHP file permissions to 644..."
-    su - "$cpuser" -s /bin/bash -c \
-        "find \"$docroot\" -type f -iname '*.php' -exec chmod 644 {} \;" 2>/dev/null \
+    find "$docroot" -type f -iname '*.php' -exec chmod 644 {} \; 2>/dev/null \
         && print_ok "Permissions updated." \
         || print_error "Permission update failed."
 
     print_action "Updating WordPress database..."
-    su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp core update-db --quiet 2>&1" \
+    run_wp "$cpuser" "$docroot" "core update-db --quiet 2>&1" \
         && print_ok "Database updated." \
         || print_error "Database update failed."
 
     print_action "Shuffling wp-config salts..."
-    su - "$cpuser" -s /bin/bash -c \
-        "cd \"$docroot\" && wp config shuffle-salts 2>&1" \
+    run_wp "$cpuser" "$docroot" "config shuffle-salts 2>&1" \
         && print_ok "Salts refreshed." \
         || print_error "Salt shuffle failed."
 
@@ -539,12 +790,23 @@ scan_wp_installation() {
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  PROCESS ALL INSTALLATIONS FOR ONE CPANEL USER
+#  PROCESS ALL INSTALLATIONS FOR ONE USER
 # ══════════════════════════════════════════════════════════════════════════════
 
 process_user() {
     local cpuser="$1"
     print_user_header "$cpuser"
+
+    # Resolve the user's actual home directory from the OS (panel-agnostic)
+    local user_home
+    user_home=$(get_user_home "$cpuser")
+
+    if [[ -z "$user_home" || ! -d "$user_home" ]]; then
+        print_error "Cannot determine home directory for user '${cpuser}'. Skipping."
+        return
+    fi
+
+    print_info "Home directory: ${user_home}"
 
     local doctroots=()
     while IFS= read -r wpdir; do
@@ -555,7 +817,7 @@ process_user() {
             continue
         fi
         doctroots+=("$dir")
-    done < <(find "/home/${cpuser}/" -type d -name 'wp-content' 2>/dev/null | sort -u)
+    done < <(find "$user_home" -type d -name 'wp-content' 2>/dev/null | sort -u)
 
     local total=${#doctroots[@]}
 
@@ -584,6 +846,27 @@ process_user() {
 
 print_banner
 
+# ── Allow manual PHP override via env variable ────────────────────────────────
+# e.g.:  WP_PHP_BIN=/opt/remi/php82/root/usr/bin/php ./wp_remediation user1
+if [[ -n "$WP_PHP_BIN" ]]; then
+    if [[ ! -x "$WP_PHP_BIN" ]]; then
+        echo -e "  ${C_RED}✖  WP_PHP_BIN='${WP_PHP_BIN}' is not executable. Exiting.${RESET}"
+        exit 1
+    fi
+    DETECTED_PANEL="manual override"
+    DETECTED_PHP_BIN="$WP_PHP_BIN"
+    # Still need WP_BIN resolved
+    WP_BIN=$(command -v wp 2>/dev/null || echo "/usr/local/bin/wp")
+    if [[ ! -f "$WP_BIN" ]]; then
+        echo -e "  ${C_RED}✖  WP-CLI not found at '${WP_BIN}'. Exiting.${RESET}"
+        exit 1
+    fi
+    print_info "PHP binary (manual): ${WP_PHP_BIN}"
+    print_info "WP-CLI bin         : ${WP_BIN}"
+else
+    detect_panel_and_php
+fi
+
 _SITE_COUNT_FILE=$(mktemp)
 
 # ── Accept usernames ──────────────────────────────────────────────────────────
@@ -594,7 +877,7 @@ cpusers=()
 if [[ $# -gt 0 ]]; then
     cpusers=("$@")
 else
-    echo -e "${BOLD}${C_CYAN}Enter cPanel username(s).${RESET}"
+    echo -e "${BOLD}${C_CYAN}Enter username(s).${RESET}"
     echo -e "${C_GRAY}  Space-separated on one line, or paste a block then press Ctrl+D:${RESET}"
     while IFS= read -r line; do
         for token in $line; do
