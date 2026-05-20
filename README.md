@@ -37,23 +37,16 @@ A powerful Bash script for cPanel server administrators to **scan, verify, and r
 
 ## 🚀 Usage
 
-### Make the script executable
-
-```bash
-wget https://raw.githubusercontent.com/anoopmedackal/WP_Security_report/main/wp_remediation.sh
-chmod +x wp_remediation.sh
-```
-
 ### Option 1 — Pass usernames as arguments
 
 ```bash
-./wp_remediation.sh user1 user2 user3
+bash <(curl -s https://raw.githubusercontent.com/anoopmedackal/WP_Security_report/main/wp_remediation.sh) user1 user2 user3
 ```
 
 ### Option 2 — Interactive mode (paste a list, then Ctrl+D)
 
 ```bash
-./wp_remediation.sh
+bash <(curl -s https://raw.githubusercontent.com/anoopmedackal/WP_Security_report/main/wp_remediation.sh)
 ```
 
 ```
