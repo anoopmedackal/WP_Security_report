@@ -227,39 +227,49 @@ _build_html() {
     <pre>
 HTMLHEAD
 
-    # ── ANSI → HTML conversion via Python3 ────────────────────────────────────
-    python3 - "$ANSI_LOG" >> "$HTML_FILE" << 'PYEOF'
-import sys, re, html as htmllib
 
-# Map ANSI codes → CSS classes
+    # ── ANSI → HTML conversion via Python3 ──────────────────────────────────
+    # FIX 1: Write the converter to a temp file instead of using a heredoc
+    #         on the same command as >>. Bash competing for stdin in that form
+    #         (python3 - arg >> file << HEREDOC) silently drops the script
+    #         body on some environments, producing zero output — exactly the
+    #         "header only" symptom seen with large user lists.
+    #
+    # FIX 2: Process ANSI_LOG line-by-line instead of f.read() + one giant
+    #         string. For large multi-user runs the log can be many MB;
+    #         reading it all at once + building one huge converted string can
+    #         exhaust RAM and get OOM-killed, again leaving the HTML empty.
+    local _py_conv
+    _py_conv=$(mktemp /tmp/wp_ansi_conv_XXXXXX.py)
+    cat > "$_py_conv" << 'INNEREOF'
+import sys, re, html as htmllib, io
+
 CODE_MAP = {
-    '1':        'b',    # bold
-    '2':        'd',    # dim
-    '97':       'fw',   # white
-    '96':       'fc',   # cyan
-    '94':       'fb',   # blue
-    '92':       'fg',   # green
-    '93':       'fy',   # yellow
-    '91':       'fr',   # red
-    '95':       'fm',   # magenta
-    '38;5;214': 'fo',   # orange
-    '38;5;245': 'fz',   # gray
-    '44':       'bgb',  # bg blue
-    '48;5;235': 'bgd',  # bg dark
+    '1':        'b',
+    '2':        'd',
+    '97':       'fw',
+    '96':       'fc',
+    '94':       'fb',
+    '92':       'fg',
+    '93':       'fy',
+    '91':       'fr',
+    '95':       'fm',
+    '38;5;214': 'fo',
+    '38;5;245': 'fz',
+    '44':       'bgb',
+    '48;5;235': 'bgd',
 }
 
-ESC_RE = re.compile(r'\x1b\[([0-9;]+)m')
+ESC_RE = re.compile(r'\[([0-9;]+)m')
 
-def convert(text):
+def convert_line(text, depth):
+    """Convert one line; carry open-span depth across lines."""
     out = []
-    depth = 0
     last = 0
     for m in ESC_RE.finditer(text):
-        raw = htmllib.escape(text[last:m.start()])
-        out.append(raw)
+        out.append(htmllib.escape(text[last:m.start()]))
         code = m.group(1)
         if code == '0':
-            # Close all open spans
             out.append('</span>' * depth)
             depth = 0
         else:
@@ -269,14 +279,23 @@ def convert(text):
                 depth += 1
         last = m.end()
     out.append(htmllib.escape(text[last:]))
-    out.append('</span>' * depth)
-    return ''.join(out)
+    return ''.join(out), depth
 
-with open(sys.argv[1], 'r', errors='replace') as f:
-    content = f.read()
+out = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', write_through=False)
+depth = 0
+with open(sys.argv[1], 'r', errors='replace', buffering=65536) as f:
+    for line in f:
+        converted, depth = convert_line(line, depth)
+        out.write(converted)
+out.flush()
+INNEREOF
 
-print(convert(content), end='')
-PYEOF
+    python3 "$_py_conv" "$ANSI_LOG" >> "$HTML_FILE"
+    local _py_exit=$?
+    rm -f "$_py_conv"
+    [[ $_py_exit -ne 0 ]] && \
+        echo "<!-- wp_remediation: ANSI->HTML conversion failed (exit ${_py_exit}) -->" >> "$HTML_FILE"
+
 
     # ── Close HTML ────────────────────────────────────────────────────────────
     cat >> "$HTML_FILE" << HTMLFOOT
