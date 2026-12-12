@@ -440,5 +440,3 @@ For production use:
 8. Independently verify all findings and coordinate any plugin/theme updates or malware removal as a separate, approved task.
 
 ---
-
-**Project note:** This README describes the behaviour implemented in the current `wp-remediation.sh` script. If the script's commands, supported panels, output formats or environment variables change, update this document accordingly.
