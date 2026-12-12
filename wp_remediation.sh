@@ -664,8 +664,7 @@ Recommended action: <for example "Update to 8.4.1" or "Deactivate and remove">
    "No action needed based on our review." Do not call it secure.
 4. A short "Recommended next steps:" list with "- " bullets: take a full backup first,
    apply the updates above, delete inactive plugins and themes that are not needed.
-5. An offer to help with the updates, then a sign-off using [Your name] and [Company].
-
+   
 EMAIL CONTENT RULES
 - Calm, factual, plain-language tone, no alarmism. Never say or imply the site has been
   hacked; say the installed versions are known to have security issues.
