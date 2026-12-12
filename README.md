@@ -1,6 +1,6 @@
 # WordPress Remediation Script
 
-A Bash utility for auditing and performing a limited set of maintenance/remediation actions on WordPress installations hosted under **cPanel/WHM** or **Plesk** accounts.
+A Bash utility for auditing and performing a limited set of maintenance/remediation actions on WordPress installations hosted under **cPanel/WHM**, **InterWorx**, or **Plesk** accounts.
 
 It discovers WordPress installations beneath selected system accounts, runs WordPress core and plugin integrity checks, inventories component versions, reports administrator accounts and available updates, and then performs several changes to each detected installation.
 
@@ -24,7 +24,7 @@ It discovers WordPress installations beneath selected system accounts, runs Word
 
 ## What it does
 
-For each selected cPanel or Plesk system account, the script:
+For each selected cPanel, InterWorx, or Plesk system account, the script:
 
 1. Resolves the account's home directory using the system account database.
 2. Searches beneath that home directory for directories named `wp-content` and treats their parent directories as candidate WordPress document roots.
@@ -67,12 +67,13 @@ A PHP file in `wp-content/uploads` is flagged for review; the script does not de
 
 - cPanel/WHM
 - Plesk
+- InterWorx
 
-The panel is detected from the presence of the cPanel or Plesk installation directories. If neither is found, the script labels the panel as `unknown`; account discovery still relies on system accounts and their home directories.
+The panel is detected from the presence of the cPanel, InterWorx, or Plesk installation directories. If neither is found, the script labels the panel as `unknown`; account discovery still relies on system accounts and their home directories.
 
 ### Required access
 
-Run the script as `root` or another account with equivalent privileges to:
+Run the script as `root` to:
 
 - Read the selected accounts' home directories.
 - Query system accounts with `getent` and `id`.
@@ -119,7 +120,7 @@ Requirements for this execution method:
 - `curl` must be installed and the server must be able to reach `raw.githubusercontent.com`.
 - The script's normal runtime requirements still apply, including root-level access for account discovery and `su`, PHP CLI, WP-CLI, and the other utilities listed above.
 
-> **Security note:** This method executes the current contents of the remote `main` branch. Review the script before running it and ensure you trust the repository and the source URL. The contents can change whenever the branch is updated. For change-controlled production use, consider reviewing and using a specific commit URL rather than tracking `main`.
+> **Security note:** This method executes the current contents of the remote `main` branch. Review the script before running it and ensure you trust the repository and the source URL. The contents can change whenever the branch is updated.
 
 The examples below use `curl -fsSL` instead of `curl -s`: `-f` makes HTTP errors fail, `-sS` keeps output quiet while still displaying curl errors, and `-L` follows redirects. If you prefer the exact quiet form, `curl -s` can be used as in the examples you originally specified, but it does not provide the same HTTP-error handling.
 
@@ -127,7 +128,7 @@ The examples below use `curl -fsSL` instead of `curl -s`: `-f` makes HTTP errors
 
 ### Option 1 — Pass usernames as arguments
 
-Pass one or more cPanel/Plesk system usernames after the process-substitution command:
+Pass one or more cPanel/Plesk/InterWorx system usernames after the process-substitution command:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/anoopmedackal/WP_Security_report/main/wp_remediation.sh) user1 user2 user3
