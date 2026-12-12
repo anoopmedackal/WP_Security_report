@@ -1,7 +1,7 @@
 #!/bin/bash
 # =============================================================================
 #  WordPress Malware Remediation Script — Multi-Panel Edition
-#  Supports: cPanel/WHM and Plesk servers
+#  Supports: cPanel/WHM, Plesk and InterWorx servers
 #  Scans, verifies, and remediates WordPress installations across panel accounts
 # =============================================================================
 
@@ -108,6 +108,8 @@ detect_panel() {
         echo "cpanel"
     elif [[ -d /opt/psa ]] || [[ -d /usr/local/psa ]]; then
         echo "plesk"
+    elif [[ -d /usr/local/interworx ]]; then
+        echo "interworx"
     else
         echo "unknown"
     fi
@@ -207,7 +209,7 @@ _build_html() {
   <div class="report-header">
     <div class="report-header-left">
       <h1><span class="shield">🛡</span> WordPress Remediation Report</h1>
-      <p>Automated malware scan &amp; remediation — Multi-Panel Edition (cPanel &amp; Plesk)</p>
+      <p>Automated malware scan &amp; remediation — Multi-Panel Edition (cPanel, Plesk &amp; InterWorx)</p>
     </div>
     <div class="report-header-right">
       <span class="badge info">Generated: ${gen_time}</span>
@@ -448,8 +450,8 @@ record_inventory() {
 # Pull "account|docroot|core version" rows out of a plain-text scan report.
 parse_report_sites() {
     awk '
-        /^║/ && /(cPanel User|Plesk Account) *:/ {
-            l=$0; sub(/^.*(cPanel User|Plesk Account) *: */,"",l); sub(/[^A-Za-z0-9_.-].*$/,"",l); user=l; next }
+        /^║/ && /(cPanel User|Plesk Account|InterWorx User|System User) *:/ {
+            l=$0; sub(/^.*(cPanel User|Plesk Account|InterWorx User|System User) *: */,"",l); sub(/[^A-Za-z0-9_.-].*$/,"",l); user=l; next }
         /Installation \[[0-9]+\/[0-9]+\]:/ {
             d=$0; sub(/.*Installation \[[0-9]+\/[0-9]+\]: */,"",d); sub(/ +$/,"",d); docroot=d; next }
         /WordPress Version :/ {
@@ -659,7 +661,7 @@ What the issue allows: <one plain sentence, no jargon>
 Recommended action: <for example "Update to 8.4.1" or "Deactivate and remove">
 
    If a site has no qualifying findings, write the site line followed by
-   "Based on our review no security vulenrabilities were found." Do not call it secure.
+   "No action needed based on our review." Do not call it secure.
 4. A short "Recommended next steps:" list with "- " bullets: take a full backup first,
    apply the updates above, delete inactive plugins and themes that are not needed.
 5. An offer to help with the updates, then a sign-off using [Your name] and [Company].
@@ -939,11 +941,12 @@ process_user() {
     fi
 
     # Label header differently per panel
-    if [[ "$PANEL_TYPE" == "plesk" ]]; then
-        print_user_header "Plesk Account" "$cpuser"
-    else
-        print_user_header "cPanel User  " "$cpuser"
-    fi
+    case "$PANEL_TYPE" in
+        plesk)     print_user_header "Plesk Account" "$cpuser" ;;
+        interworx) print_user_header "InterWorx User" "$cpuser" ;;
+        cpanel)    print_user_header "cPanel User  " "$cpuser" ;;
+        *)         print_user_header "System User  " "$cpuser" ;;
+    esac
 
     local doctroots=()
     while IFS= read -r wpdir; do
@@ -988,7 +991,7 @@ else
     PHP_TRY=("php")                               # the account's own PHP first (same as a manual login)
     while IFS= read -r p; do
         [[ -x "$p" ]] && PHP_TRY+=("$p")
-    done < <(ls -1d /opt/cpanel/ea-php*/root/usr/bin/php /opt/alt/php*/usr/bin/php /opt/plesk/php/*/bin/php 2>/dev/null | sort -rV)
+    done < <(ls -1d /opt/cpanel/ea-php*/root/usr/bin/php /opt/alt/php*/usr/bin/php /opt/plesk/php/*/bin/php /opt/remi/php*/root/usr/bin/php 2>/dev/null | sort -rV)
     for p in /usr/local/cpanel/3rdparty/bin/php /usr/bin/php /usr/local/bin/php; do
         [[ -x "$p" ]] && PHP_TRY+=("$p")
     done
