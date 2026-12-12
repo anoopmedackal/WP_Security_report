@@ -23,22 +23,64 @@ C_GRAY="\e[38;5;245m"
 BG_BLUE="\e[44m"
 BG_DARK="\e[48;5;235m"
 
-# ── Report File Setup ──────────────────────────────────────────────────────────
+# ── Argument parsing: flags first, everything else is an account username ─────
+usage() {
+cat << 'USAGE'
+Usage:
+  wp_remediation.sh [user1 user2 ...]
+        Scan WordPress sites for the given accounts (prompts for names if none given).
+        Writes a .txt report, an .html report and a version inventory (.tsv).
+
+  wp_remediation.sh --llm-prompt [--report FILE] [user1 user2 ...]
+        Build LLM vulnerability-review prompts from an EXISTING scan. No scan is run
+        and nothing on any site is changed.
+          --report FILE   A wp_report_*.txt or wp_inventory_*.tsv (name or full path).
+                          Default: choose from the latest reports (Enter = newest).
+          user ...        Only build prompts for these accounts (default: all in the report).
+
+Environment:
+  LLM_SEVERITY_SCOPE="Medium, High and Critical"   severities the LLM should report
+  WP_PHP_BIN=/path/to/php                          force one PHP binary for WP-CLI
+  REPORT_DIR=/root/wp_remediation_reports          where reports/inventories/prompts live
+USAGE
+}
+
+MODE="scan"; REPORT_ARG=""; _args=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --llm-prompt)  MODE="llm" ;;
+        --report)      REPORT_ARG="${2:-}"; shift ;;
+        --report=*)    REPORT_ARG="${1#--report=}" ;;
+        -h|--help)     usage; exit 0 ;;
+        -*)            echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *)             _args+=("$1") ;;
+    esac
+    shift
+done
+set -- "${_args[@]}"
+
+# ── Paths ──────────────────────────────────────────────────────────────────────
 TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
-REPORT_DIR="/root/wp_remediation_reports"
+REPORT_DIR="${REPORT_DIR:-/root/wp_remediation_reports}"
 mkdir -p "$REPORT_DIR"
-REPORT_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.txt"
-HTML_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.html"
-ANSI_LOG=$(mktemp)
+INVENTORY_FILE="$REPORT_DIR/wp_inventory_${TIMESTAMP}.tsv"
+LLM_PROMPT_DIR="$REPORT_DIR/llm_prompts_${TIMESTAMP}"
 
-# Cleanup temp files on exit, then convert ANSI log → HTML
-trap '_build_html; rm -f "$ANSI_LOG" "$_SITE_COUNT_FILE"' EXIT
+# ── Scan mode only: write txt/html reports and tee all output ──────────────────
+if [[ "$MODE" == "scan" ]]; then
+    REPORT_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.txt"
+    HTML_FILE="$REPORT_DIR/wp_report_${TIMESTAMP}.html"
+    ANSI_LOG=$(mktemp)
 
-# ── Tee: terminal + plain txt (ANSI stripped) + raw ANSI log for HTML ─────────
-exec > >(tee \
-    >(sed 's/\x1b\[[0-9;]*m//g' >> "$REPORT_FILE") \
-    >(cat >> "$ANSI_LOG") \
-) 2>&1
+    # Cleanup temp files on exit, then convert ANSI log → HTML
+    trap '_build_html; rm -f "$ANSI_LOG" "$_SITE_COUNT_FILE"' EXIT
+
+    # Tee: terminal + plain txt (ANSI stripped) + raw ANSI log for HTML
+    exec > >(tee \
+        >(sed 's/\x1b\[[0-9;]*m//g' >> "$REPORT_FILE") \
+        >(cat >> "$ANSI_LOG") \
+    ) 2>&1
+fi
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SERVER PANEL DETECTION + PHP/WP-CLI RESOLUTION
@@ -290,6 +332,8 @@ print_final_summary() {
     print_section "Total WP Sites  :" "$2"
     print_section "TXT Report      :" "${REPORT_FILE}"
     print_section "HTML Report     :" "${HTML_FILE}"
+    [[ -s "$INVENTORY_FILE" ]] && print_section "Inventory File   :" "${INVENTORY_FILE}"
+    [[ -s "$INVENTORY_FILE" ]] && echo -e "  ${DIM}${C_GRAY}Tip: run  $0 --llm-prompt  to build LLM vulnerability-review prompts from this scan.${RESET}"
     echo -e "  ${DIM}${C_GRAY}Finished: $(date '+%Y-%m-%d %H:%M:%S')${RESET}"
     echo -e ""
 }
@@ -362,6 +406,7 @@ resolve_wp_for_user() {
         if [[ $WP_RC -eq 0 && -n "$WP_OUT" ]]; then
             USER_PHP[$cpuser]="$cand"
             WP_PHP_USED="$cand"
+            WP_SITEURL="$WP_OUT"
             return 0
         fi
         [[ -z "$WP_FAIL_REASON" ]] && WP_FAIL_REASON="${cand} → ${WP_ERR:-exit code ${WP_RC}, no output}"
@@ -369,6 +414,323 @@ resolve_wp_for_user() {
     WP_FAIL_REASON="${WP_FAIL_REASON}  (tried ${tried} PHP binaries)"
     WP=""
     return 1
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  VERSION INVENTORY  (written by every scan, used by --llm-prompt)
+# ══════════════════════════════════════════════════════════════════════════════
+# File format (pipe separated):
+#   META|<capture date>
+#   SITE|<account>|<docroot>|<site url>|<core version>|<wp-cli ok 1/0>
+#   PLUGIN|<slug>|<version>|<status>|<update version>     (belongs to the SITE above)
+#   THEME|<slug>|<version>|<status>|<update version>
+LLM_SEVERITY_SCOPE="${LLM_SEVERITY_SCOPE:-Medium, High and Critical}"
+PLUGIN_ROWS=""; THEME_ROWS=""; WP_SITEURL=""
+SELECTED_REPORT=""; SELECTED_INV=""
+
+record_inventory() {
+    local cpuser="$1" docroot="$2" version="$3" ok="$4" url=""
+    [[ $ok -eq 1 ]] && url="$WP_SITEURL"
+    [[ -s "$INVENTORY_FILE" ]] || echo "META|$(date +%F)" > "$INVENTORY_FILE"
+    {
+        echo "SITE|${cpuser}|${docroot}|${url}|${version}|${ok}"
+        if [[ $ok -eq 1 ]]; then
+            echo "$PLUGIN_ROWS" | awk -F, 'NF>=3 && $2!="dropin" {print "PLUGIN|"$1"|"$3"|"$2"|"$4}'
+            echo "$THEME_ROWS"  | awk -F, 'NF>=3 {print "THEME|"$1"|"$3"|"$2"|"$4}'
+        fi
+    } >> "$INVENTORY_FILE"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  LLM PROMPT MODE  (--llm-prompt)
+# ══════════════════════════════════════════════════════════════════════════════
+
+# Pull "account|docroot|core version" rows out of a plain-text scan report.
+parse_report_sites() {
+    awk '
+        /^║/ && /(cPanel User|Plesk Account) *:/ {
+            l=$0; sub(/^.*(cPanel User|Plesk Account) *: */,"",l); sub(/[^A-Za-z0-9_.-].*$/,"",l); user=l; next }
+        /Installation \[[0-9]+\/[0-9]+\]:/ {
+            d=$0; sub(/.*Installation \[[0-9]+\/[0-9]+\]: */,"",d); sub(/ +$/,"",d); docroot=d; next }
+        /WordPress Version :/ {
+            v=$0; sub(/.*WordPress Version : */,"",v); sub(/ +$/,"",v)
+            if (user!="" && docroot!="") print user "|" docroot "|" v
+            docroot="" }
+    ' "$1"
+}
+
+# Light, read-only pass: versions only. No checksums, no downloads, no chmod, no writes.
+rebuild_inventory() {
+    local sites="$1" inv="$2" total i=0 user docroot rep_core core ok
+    total=$(echo "$sites" | grep -c .)
+    init_toolchain
+    INVENTORY_FILE="$inv"; : > "$inv"
+    while IFS='|' read -r user docroot rep_core; do
+        i=$((i + 1))
+        if [[ ! -d "$docroot" ]] || ! id -u "$user" >/dev/null 2>&1; then
+            print_warn "[${i}/${total}] ${docroot} — no longer exists, skipped"; continue
+        fi
+        core=$(grep -s '^\$wp_version' "${docroot}/wp-includes/version.php" | cut -d\' -f2)
+        core="${core:-$rep_core}"
+        PLUGIN_ROWS=""; THEME_ROWS=""; ok=0
+        if resolve_wp_for_user "$user" "$docroot"; then
+            ok=1
+            wp_run "$user" "$docroot" 90 plugin list --fields=name,status,version,update_version --format=csv --skip-plugins --skip-themes
+            [[ $WP_RC -eq 0 ]] && PLUGIN_ROWS=$(echo "$WP_OUT" | tail -n +2)
+            wp_run "$user" "$docroot" 90 theme list  --fields=name,status,version,update_version --format=csv --skip-plugins --skip-themes
+            [[ $WP_RC -eq 0 ]] && THEME_ROWS=$(echo "$WP_OUT" | tail -n +2)
+            print_ok "[${i}/${total}] ${docroot}"
+        else
+            print_warn "[${i}/${total}] ${docroot} — WP-CLI could not run (core version only)"
+        fi
+        record_inventory "$user" "$docroot" "$core" "$ok"
+    done <<< "$sites"
+}
+
+# Sets SELECTED_REPORT (.txt, may be empty) and SELECTED_INV (.tsv path).
+select_report() {
+    SELECTED_REPORT=""; SELECTED_INV=""
+    local ts
+    if [[ -n "$REPORT_ARG" ]]; then
+        local f="$REPORT_ARG"
+        [[ -f "$f" ]] || f="${REPORT_DIR}/${REPORT_ARG}"
+        [[ -f "$f" ]] || { print_error "File not found: ${REPORT_ARG}"; return 1; }
+        if [[ "$f" == *.tsv ]]; then SELECTED_INV="$f"; return 0; fi
+        SELECTED_REPORT="$f"
+    else
+        local reports=() r
+        while IFS= read -r r; do reports+=("$r"); done < <(ls -1 "${REPORT_DIR}"/wp_report_*.txt 2>/dev/null | sort -r | head -n 10)
+        if [[ ${#reports[@]} -eq 0 ]]; then
+            print_error "No scan reports found in ${REPORT_DIR}. Run a scan first."; return 1
+        fi
+        SELECTED_REPORT="${reports[0]}"
+        if [[ -t 0 && ${#reports[@]} -gt 1 ]]; then
+            echo -e "\n  ${BOLD}${C_CYAN}Available scan reports (newest first):${RESET}"
+            local n=0 tag
+            for r in "${reports[@]}"; do
+                n=$((n + 1)); ts=$(basename "$r" .txt); ts=${ts#wp_report_}
+                if [[ -s "${REPORT_DIR}/wp_inventory_${ts}.tsv" ]]; then tag="${C_GREEN}inventory saved${RESET}"
+                else tag="${C_YELLOW}no inventory — will be rebuilt (light, read-only)${RESET}"; fi
+                echo -e "    ${C_WHITE}${n})${RESET} ${ts}   ${tag}"
+            done
+            local choice
+            read -r -p "  Select a report [1-${#reports[@]}, Enter = 1 (newest)]: " choice
+            if [[ -n "$choice" ]]; then
+                if [[ "$choice" =~ ^[0-9]+$ && $choice -ge 1 && $choice -le ${#reports[@]} ]]; then
+                    SELECTED_REPORT="${reports[$((choice - 1))]}"
+                else
+                    print_error "Invalid selection: ${choice}"; return 1
+                fi
+            fi
+        fi
+    fi
+    ts=$(basename "$SELECTED_REPORT" .txt); ts=${ts#wp_report_}
+    SELECTED_INV="${REPORT_DIR}/wp_inventory_${ts}.tsv"
+    return 0
+}
+
+# build_llm_prompt <account> <inventory file>
+build_llm_prompt() {
+    local cpuser="$1" inv="$2"
+    local out="${LLM_PROMPT_DIR}/${cpuser}_llm_prompt.txt"
+    local block; block=$(awk -F'|' -v u="$cpuser" '$1=="SITE"{keep=($2==u)} keep{print}' "$inv")
+    [[ -n "$block" ]] || return 1
+    local nsites; nsites=$(echo "$block" | grep -c '^SITE|')
+    local inv_date; inv_date=$(grep -m1 '^META|' "$inv" | cut -d'|' -f2)
+    inv_date="${inv_date:-unknown date}"
+    mkdir -p "$LLM_PROMPT_DIR"
+
+    {
+    cat << PROMPT_HEAD
+You are a WordPress security analyst working for a web hosting provider. Below is a
+version inventory captured on ${inv_date} from ${nsites} WordPress site(s) belonging to one
+customer. Today's date is $(date +%F); research disclosures as of today. Your job is to
+(1) research publicly disclosed vulnerabilities that affect these EXACT versions and
+(2) write a clear email to the customer about the ones that matter.
+
+BEFORE YOU START
+- You need live web access. If you cannot browse, say so and stop. Do NOT answer from
+  memory: vulnerability data changes daily and this goes to a customer.
+- Never invent or guess CVE IDs, affected-version ranges, fixed versions or links.
+  Every finding must cite a source URL that you actually opened.
+
+WHAT TO REPORT (a finding must meet ALL of these)
+1. Severity: ${LLM_SEVERITY_SCOPE} only. (CVSS v3.x: Medium 4.0-6.9, High 7.0-8.9,
+   Critical 9.0-10.0.) Ignore Low (below 4.0) and informational issues completely. If
+   sources disagree on severity, use the higher published score and say which source.
+2. Version match: the installed version is inside the advisory's affected range AND is
+   lower than the fixed version (or no fix exists yet). Check the actual range in the
+   advisory, not just its title. If installed version >= fixed version, it is NOT affected.
+3. Realistically exploitable on a typical site:
+   - Include: unauthenticated issues, and ones needing only a low-privilege account
+     (subscriber, customer, contributor, author), e.g. RCE, arbitrary file upload or
+     deletion, SQL injection, authentication bypass, privilege escalation, stored XSS
+     reachable by low-privilege users, and similar.
+   - Exclude: issues that require an administrator account (they already have full
+     control), non-default or unusual settings, physical or local access, multisite-only
+     issues, or purely theoretical chains with no practical attack path.
+   - Raise priority and say so if there is a public proof of concept, the issue is
+     listed in CISA KEV, or a source reports active exploitation.
+4. Inactive plugins/themes: still check them. Many issues can be triggered by requesting
+   the file directly even when the plugin is deactivated. Report such findings and
+   recommend deleting the unused component.
+
+WHERE TO LOOK
+Wordfence Intelligence vulnerability database, Patchstack database, WPScan / WPVulnerability,
+NVD, CISA KEV, plus the WordPress.org changelog and vendor security advisories.
+Names below are WordPress.org slugs. For premium or custom components that are not on
+WordPress.org, check the vendor's changelog and advisories; if you cannot verify, list
+them under "Could not verify" in the internal summary and NOT in the customer email.
+
+INVENTORY
+PROMPT_HEAD
+
+    local n=0 section="" kind a b c d e
+    while IFS='|' read -r kind a b c d e; do
+        case "$kind" in
+            SITE)   # a=account b=docroot c=url d=core e=wp-cli ok
+                n=$((n + 1)); section=""
+                echo ""
+                echo "------------------------------------------------------------"
+                echo "SITE ${n} of ${nsites}: ${c:-(URL unavailable: $(basename "$b"))}"
+                echo "WordPress core: ${d}"
+                [[ "$e" != "1" ]] && echo "NOTE: plugin/theme inventory unavailable for this site (WP-CLI could not run). Core version only."
+                ;;
+            PLUGIN) # a=slug b=version c=status d=update
+                [[ "$section" != "plugins" ]] && { echo "Plugins:"; section="plugins"; }
+                echo "- ${a} (installed ${b}, ${c}, newer version available: ${d:-none})"
+                ;;
+            THEME)
+                [[ "$section" != "themes" ]] && { echo "Themes:"; section="themes"; }
+                echo "- ${a} (installed ${b}, ${c}, newer version available: ${d:-none})"
+                ;;
+        esac
+    done <<< "$block"
+
+    cat << PROMPT_TAIL
+
+------------------------------------------------------------
+OUTPUT FORMAT - follow exactly. The text will be copied into an email client, so it must
+paste cleanly no matter which AI tool produced it.
+
+FORMATTING RULES (apply to BOTH parts)
+- Plain text only. NO tables, NO pipe characters, NO markdown (no # headings, no * or **
+  or _ for emphasis, no backtick characters, no ">" quotes), no emojis, no HTML, no
+  horizontal rules.
+- Use only: short paragraphs, labeled lines written as "Label: value", and simple
+  bullets that start with "- ". Separate blocks with exactly one blank line.
+- Do not rely on indentation or alignment. Do not hard-wrap: keep each paragraph and each
+  labeled line on a single line.
+- Use straight quotes and ordinary hyphens only.
+- Put each part inside its own plain-text code block so it can be copied exactly as
+  written. Put nothing else inside the blocks.
+
+PART 1 - INTERNAL SUMMARY (for the hosting technician, not the customer)
+For each site, write the site line, then one block per qualifying finding, using exactly
+these labels:
+
+Site: <site URL>
+
+Component: <slug> (<plugin, theme or WordPress core>)
+Installed version: <version>
+Severity: <Medium, High or Critical> (CVSS <score>, <source>)
+Advisory: <CVE or advisory ID>
+Access needed: <unauthenticated, or the lowest account role needed>
+Fixed in: <version, or "no fix available">
+Exploited in the wild or public PoC: <yes or no, with the source if yes>
+Source: <URL you opened>
+
+End Part 1 with two lists using "- " bullets, headed by the lines "Could not verify:" and
+"Checked and clear:" so the technician can see what was covered.
+
+PART 2 - CUSTOMER EMAIL (one email covering all sites above)
+Layout, in this order:
+1. A first line "Subject: <short, calm subject>", then a blank line.
+2. Greeting using [Customer name], then a short intro paragraph: we reviewed the versions
+   of WordPress, plugins and themes on your sites and found some with known security
+   issues that attackers could use.
+3. For each site, the line "Site: <site URL>" followed by one block per finding with
+   exactly these labels, and one blank line between blocks:
+
+Component: <name> (<plugin, theme or WordPress core>)
+Installed version: <version>
+Severity: <Medium, High or Critical>
+What the issue allows: <one plain sentence, no jargon>
+Recommended action: <for example "Update to 8.4.1" or "Deactivate and remove">
+
+   If a site has no qualifying findings, write the site line followed by
+   "Based on our review no security vulenrabilities were found." Do not call it secure.
+4. A short "Recommended next steps:" list with "- " bullets: take a full backup first,
+   apply the updates above, delete inactive plugins and themes that are not needed.
+5. An offer to help with the updates, then a sign-off using [Your name] and [Company].
+
+EMAIL CONTENT RULES
+- Calm, factual, plain-language tone, no alarmism. Never say or imply the site has been
+  hacked; say the installed versions are known to have security issues.
+- No exploit steps, payloads or proof-of-concept details.
+- Recommended action: if the "newer version available" in the inventory is at or above
+  the fixed version, tell them to update to it; otherwise name the fixed version from the
+  advisory. If no fix exists, recommend deactivating and removing the component or
+  replacing it. For inactive components, recommend deleting them.
+- Items you could not verify belong only in Part 1, never in the customer email.
+
+PROMPT_TAIL
+    } > "$out"
+    print_ok "${cpuser}: ${nsites} site(s) → ${out}"
+}
+
+run_llm_mode() {
+    local filter=("$@") u
+    echo -e ""
+    echo -e "${BOLD}${BG_BLUE}${C_WHITE}   LLM Vulnerability-Review Prompt Builder  (no scan, no changes)   ${RESET}"
+    echo -e ""
+
+    select_report || return 1
+    [[ -n "$SELECTED_REPORT" ]] && print_info "Report    : $(basename "$SELECTED_REPORT")"
+
+    if [[ -s "$SELECTED_INV" ]]; then
+        print_ok "Saved inventory found — no WP-CLI needed: $(basename "$SELECTED_INV")"
+    else
+        if [[ -z "$SELECTED_REPORT" ]]; then
+            print_error "Inventory file is missing or empty: ${SELECTED_INV}"; return 1
+        fi
+        local sites n
+        sites=$(parse_report_sites "$SELECTED_REPORT")
+        n=$(echo "$sites" | grep -c .)
+        if [[ $n -eq 0 ]]; then
+            print_error "No WordPress installations could be read from that report."; return 1
+        fi
+        print_warn "This report has no saved inventory. Rebuilding it needs a light, read-only"
+        print_warn "WP-CLI pass over ${n} site(s): version lists only, nothing is changed or downloaded."
+        if [[ -t 0 ]]; then
+            local ans; read -r -p "  Continue? [Y/n]: " ans
+            [[ "$ans" =~ ^[Nn] ]] && { print_info "Cancelled."; return 1; }
+        fi
+        echo ""
+        rebuild_inventory "$sites" "$SELECTED_INV" || return 1
+        print_ok "Inventory saved for next time: $(basename "$SELECTED_INV")"
+    fi
+
+    local users=()
+    while IFS= read -r u; do users+=("$u"); done < <(awk -F'|' '$1=="SITE" && !seen[$2]++ {print $2}' "$SELECTED_INV")
+    if [[ ${#users[@]} -eq 0 ]]; then print_error "Inventory contains no sites."; return 1; fi
+
+    for u in "${filter[@]}"; do
+        printf '%s\n' "${users[@]}" | grep -qx "$u" || print_warn "Account '${u}' is not in this inventory — skipped."
+    done
+
+    echo ""
+    local made=0
+    for u in "${users[@]}"; do
+        if [[ ${#filter[@]} -gt 0 ]] && ! printf '%s\n' "${filter[@]}" | grep -qx "$u"; then continue; fi
+        build_llm_prompt "$u" "$SELECTED_INV" && made=$((made + 1))
+    done
+
+    echo ""
+    if [[ $made -eq 0 ]]; then print_error "No prompts were generated."; return 1; fi
+    print_section "Prompts built :" "${made}"
+    print_section "Location      :" "${LLM_PROMPT_DIR}/"
+    echo -e "  ${DIM}${C_GRAY}Severity scope: ${LLM_SEVERITY_SCOPE}. Review the LLM's findings before emailing a customer.${RESET}\n"
 }
 
 print_update_table() {   # $1=label  $2=csv rows (name,current,available)
@@ -409,6 +771,8 @@ scan_wp_installation() {
         print_error "WP-CLI could not run on this site — WP-CLI based checks are skipped."
         print_item  "Reason: ${WP_FAIL_REASON}"
     fi
+
+    PLUGIN_ROWS=""; THEME_ROWS=""
 
     # ── Core Checksum ─────────────────────────────────────────────────────────
     print_subheading "CORE FILE INTEGRITY"
@@ -466,11 +830,13 @@ scan_wp_installation() {
             print_ok "No extra files found in checksum-verifiable plugins."
         fi
 
-        wp_run "$cpuser" "$docroot" 90 plugin list --update=available --fields=name,version,update_version --format=csv --skip-plugins --skip-themes
+        wp_run "$cpuser" "$docroot" 90 plugin list --fields=name,status,version,update_version --format=csv --skip-plugins --skip-themes
         if [[ $WP_RC -ne 0 ]]; then
             print_warn "Could not check plugin updates: ${WP_ERR:-exit ${WP_RC}}"
         else
-            local plugin_updates; plugin_updates=$(echo "$WP_OUT" | tail -n +2)
+            PLUGIN_ROWS=$(echo "$WP_OUT" | tail -n +2)
+            local plugin_updates
+            plugin_updates=$(echo "$PLUGIN_ROWS" | awk -F, 'NF>=4 && $2!="dropin" && $4!="" {print $1","$3","$4}')
             if [[ -z "$plugin_updates" ]]; then print_ok "All plugins are up to date."
             else print_update_table "Plugins" "$plugin_updates"; fi
         fi
@@ -481,15 +847,19 @@ scan_wp_installation() {
     if [[ $WP_OK -eq 0 ]]; then
         print_warn "Skipped — WP-CLI unavailable."
     else
-        wp_run "$cpuser" "$docroot" 90 theme list --update=available --fields=name,version,update_version --format=csv --skip-plugins --skip-themes
+        wp_run "$cpuser" "$docroot" 90 theme list --fields=name,status,version,update_version --format=csv --skip-plugins --skip-themes
         if [[ $WP_RC -ne 0 ]]; then
             print_warn "Could not check theme updates: ${WP_ERR:-exit ${WP_RC}}"
         else
-            local theme_updates; theme_updates=$(echo "$WP_OUT" | tail -n +2)
+            THEME_ROWS=$(echo "$WP_OUT" | tail -n +2)
+            local theme_updates
+            theme_updates=$(echo "$THEME_ROWS" | awk -F, 'NF>=4 && $4!="" {print $1","$3","$4}')
             if [[ -z "$theme_updates" ]]; then print_ok "All themes are up to date."
             else print_update_table "Themes" "$theme_updates"; fi
         fi
     fi
+
+    record_inventory "$cpuser" "$docroot" "$version" "$WP_OK"
 
     # ── Admin Users ───────────────────────────────────────────────────────────
     print_subheading "ADMINISTRATOR ACCOUNTS"
@@ -607,13 +977,7 @@ process_user() {
     echo "$total" >> "$_SITE_COUNT_FILE"
 }
 
-# ══════════════════════════════════════════════════════════════════════════════
-#  ENTRY POINT
-# ══════════════════════════════════════════════════════════════════════════════
-
-# ── Step 1: Detect panel ──────────────────────────────────────────────────────
-PANEL_TYPE=$(detect_panel)
-
+init_toolchain() {
 # ── Step 2: Build the list of PHP binaries to try (resolved per account later) ─
 # error_reporting=1 (E_ERROR only) hides warning noise but still shows fatal errors on stderr
 PHP_FLAGS="-d error_reporting=1 -d display_errors=stderr"
@@ -640,6 +1004,23 @@ if [[ -z "$WP_BIN" ]]; then
     echo -e "    ${C_CYAN}   chmod +x wp-cli.phar && mv wp-cli.phar /usr/local/bin/wp${RESET}"
     exit 1
 fi
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ENTRY POINT
+# ══════════════════════════════════════════════════════════════════════════════
+
+# ── Step 1: Detect panel ──────────────────────────────────────────────────────
+PANEL_TYPE=$(detect_panel)
+
+# ── --llm-prompt: separate mode, no scan ──────────────────────────────────────
+if [[ "$MODE" == "llm" ]]; then
+    run_llm_mode "$@"
+    exit $?
+fi
+
+# ── Scan mode: resolve PHP candidates + WP-CLI ────────────────────────────────
+init_toolchain
 
 # ── Step 4: Print banner (needs PHP_BIN, WP_BIN, PANEL_TYPE resolved) ────────
 print_banner
